@@ -230,5 +230,6 @@ data/processed/*
 
 # Modèles entraînés : fichiers lourds, régénérables avec le code
 models/*
-!models/.gitkeepdata/emulation/*
+!models/.gitkeep
+data/emulation/*
 !data/emulation/.gitkeep
