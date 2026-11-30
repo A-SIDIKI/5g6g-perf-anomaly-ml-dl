@@ -1,0 +1,8 @@
+détecteur,latence 200ms,perte 20%,latence 30ms,perte 5%,arret_amf,arret_upf,vues (sur 6),fausses alarmes / h
+Règle : état des fonctions,,,,,0.1,1.9,2,0.0
+Notre détecteur,3.0,2.7,4.5,5.3,0.1,1.9,6,0.0
+IF nos mesures (seuil max),5.0,,4.5,,,13.3,3,0.0
+IF nos mesures (10 % anormaux),3.0,2.7,2.5,3.3,10.2,7.1,6,153.6
+NWDAF livrée,9.0,0.6,0.5,0.3,0.1,1.9,6,31.9
+NWDAF corrigée (seuil max),,,,,,,0,0.0
+NWDAF corrigée (10 % anormaux),14.0,0.6,13.5,13.3,58.2,13.3,6,22.8
