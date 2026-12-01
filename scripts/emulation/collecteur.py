@@ -8,7 +8,7 @@ Usage : sudo python3 ~/5g/scripts/collecteur.py ~/5g/mesures/normal_1.csv [duré
 import csv, os, re, shutil, subprocess, sys, threading, time
 from datetime import datetime
 
-NS = "ueransim-001010123456780-internet-psi1"
+NS = os.environ.get("NS", "ueransim-001010123456780-internet-psi1")   # srsRAN : NS=ue1
 UPF = "10.45.0.1"
 URL = "http://10.45.0.1:8080/f_100K"
 NFS = ["amf", "smf", "upf", "nrf", "ausf", "udm", "udr", "pcf"]

@@ -3,9 +3,9 @@
 avec des pauses aléatoires, à travers le réseau 5G émulé.
 Usage : sudo python3 ~/5g/scripts/generateur_trafic.py [graine]
 """
-import random, subprocess, sys, time
+import os, random, subprocess, sys, time
 
-NS = "ueransim-001010123456780-internet-psi1"
+NS = os.environ.get("NS", "ueransim-001010123456780-internet-psi1")   # srsRAN : NS=ue1
 BASE = "http://10.45.0.1:8080/"
 FICHIERS = ["f_100K", "f_1M", "f_5M"]
 POIDS = [0.50, 0.35, 0.15]
@@ -18,7 +18,7 @@ def main():
     while True:
         nom = alea.choices(FICHIERS, POIDS)[0]
         subprocess.run(["ip", "netns", "exec", NS, "curl", "-s", "-m", "30",
-                        "--limit-rate", "1M", "-o", "/dev/null", BASE + nom])
+                        "--limit-rate", os.environ.get("LIMITE", "1M"), "-o", "/dev/null", BASE + nom])
         n += 1
         if n % 20 == 0:
             print(f"{n} téléchargements")
