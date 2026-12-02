@@ -52,13 +52,14 @@ def main():
     app = {"rtt": [], "perte": [], "web": []}
     seuils = None
     en_alerte = False
-    dep_rtt = dep_web = 0
+    dep_rtt = 0; web_lents = 0
     for k, l in enumerate(lignes(fichier), 1):
         rtt.append(float(l["rtt_ms"]) if l["rtt_ms"] else None)
         perdu.append(int(l["perdu"]))
         rtt, perdu = rtt[-10:], perdu[-10:]
         if l["web_ok"] != "":
             web_s, echec = float(l["web_s"] or 10), l["web_ok"] == "0"
+            if seuils: web_lents = web_lents + 1 if web_s > seuils["web"] else 0   # tests web lents consécutifs
         passes = [x for x in rtt if x is not None]
         rtt_med = statistics.median(passes) if passes else 1000.0
         perte = sum(perdu) / len(perdu)
@@ -78,7 +79,6 @@ def main():
 
         # durée du dépassement, en secondes consécutives
         dep_rtt = dep_rtt + 1 if rtt_med > seuils["rtt"] else 0
-        dep_web = dep_web + 1 if web_s > seuils["web"] else 0
         causes = []
         if nf_ko:
             causes.append("fonction arrêtée : " + ", ".join(n.upper() for n in nf_ko))
@@ -88,7 +88,7 @@ def main():
             causes.append(f"pertes {perte:.0%}")
         if echec:
             causes.append("page web en échec (plus de 10 s)")
-        elif dep_web >= DUREE:
+        elif web_lents >= 2:                     # deux tests web lents de suite
             causes.append(f"page web lente ({web_s:.2f} s)")
 
         if causes and not en_alerte:
