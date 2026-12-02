@@ -4,7 +4,8 @@ apprend le normal pendant les premières secondes, puis affiche une ligne par se
 
 Même logique que le notebook 20 :
   - résumé des 10 dernières secondes : latence médiane, part de pings perdus, durée du dernier test web ;
-  - seuil = valeur habituelle + marge (médiane + 3 MAD, et au moins +5 ms pour la latence) ;
+  - seuil = valeur habituelle + marge (médiane + 3 MAD, et au moins +10 ms pour la latence) ;
+  - latence et page lente : alerte seulement si le dépassement dure 3 s (un pic isolé ne suffit pas) ;
   - règle : une fonction du cœur arrêtée = alerte immédiate.
 
 Usage : python3 ~/5g/scripts/detecteur_direct.py ~/5g/mesures/demo.csv [apprentissage_s]
@@ -14,6 +15,8 @@ import csv, os, statistics, sys, time
 
 REJOUER = os.environ.get("REJOUER") == "1"
 ROUGE, VERT, GRAS, FIN = "\033[31m", "\033[32m", "\033[1m", "\033[0m"
+MARGE_RTT = 10      # ms ajoutées au minimum à la latence habituelle
+DUREE = 3           # s de dépassement continu avant d'alerter (latence, page lente)
 
 
 def lignes(fichier):
@@ -49,6 +52,7 @@ def main():
     app = {"rtt": [], "perte": [], "web": []}
     seuils = None
     en_alerte = False
+    dep_rtt = dep_web = 0
     for k, l in enumerate(lignes(fichier), 1):
         rtt.append(float(l["rtt_ms"]) if l["rtt_ms"] else None)
         perdu.append(int(l["perdu"]))
@@ -65,23 +69,26 @@ def main():
                 app["rtt"].append(rtt_med); app["perte"].append(perte); app["web"].append(web_s)
             if k == n_app:
                 m, d = mad(app["rtt"]); mw, dw = mad(app["web"])
-                seuils = {"rtt": max(m + 3 * d, m + 5), "perte": max(app["perte"]), "web": max(mw + 3 * dw, mw + 0.5)}
+                seuils = {"rtt": max(m + 3 * d, m + MARGE_RTT), "perte": max(app["perte"]), "web": max(mw + 3 * dw, mw + 0.5)}
                 print(f"{GRAS}Normal appris sur {n_app} s : latence habituelle {m:.1f} ms → seuil {seuils['rtt']:.1f} ms ; "
                       f"pertes ≤ {seuils['perte']:.0%} ; page web ≤ {seuils['web']:.2f} s{FIN}")
             elif k % 10 == 0:
                 print(f"{l['heure']}  apprentissage {k}/{n_app} s  latence {rtt_med:6.1f} ms")
             continue
 
+        # durée du dépassement, en secondes consécutives
+        dep_rtt = dep_rtt + 1 if rtt_med > seuils["rtt"] else 0
+        dep_web = dep_web + 1 if web_s > seuils["web"] else 0
         causes = []
         if nf_ko:
             causes.append("fonction arrêtée : " + ", ".join(n.upper() for n in nf_ko))
-        if rtt_med > seuils["rtt"]:
+        if dep_rtt >= DUREE:
             causes.append(f"latence {rtt_med:.0f} ms (seuil {seuils['rtt']:.0f})")
         if perte > seuils["perte"]:
             causes.append(f"pertes {perte:.0%}")
         if echec:
             causes.append("page web en échec (plus de 10 s)")
-        elif web_s > seuils["web"]:
+        elif dep_web >= DUREE:
             causes.append(f"page web lente ({web_s:.2f} s)")
 
         if causes and not en_alerte:
