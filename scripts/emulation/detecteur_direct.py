@@ -97,8 +97,8 @@ def main():
             print(f"{ROUGE}{l['heure']}  toujours en alerte : {' ; '.join(causes)}{FIN}")
         elif en_alerte:
             print(f"{VERT}{GRAS}{l['heure']}  retour à la normale{FIN}")
-        elif k % 5 == 0:
-            print(f"{l['heure']}  normal  latence {rtt_med:5.1f} ms  pertes {perte:.0%}  page {web_s:.2f} s")
+        elif k % 5 == 0 or dep_rtt or web_lents:
+            print(f"{l['heure']}  {'à surveiller' if dep_rtt or web_lents else 'normal'}  latence {rtt_med:5.1f} ms  pertes {perte:.0%}  page {web_s:.2f} s")
         en_alerte = bool(causes)
 
 
