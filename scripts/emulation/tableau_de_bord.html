@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tableau de bord 5G</title>
+<style>
+  :root {
+    --fond: #f4f5f7; --carte: #ffffff; --encre: #1f2430; --doux: #6b7280; --trait: #e3e6eb;
+    --vert: #1f9d55; --orange: #e08a00; --rouge: #d64545; --gris: #9aa3ae; --bleu: #2f6fb3;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--fond); color: var(--encre);
+         font: 15px/1.4 "Segoe UI", Ubuntu, Arial, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px 6px; }
+  header h1 { font-size: 20px; margin: 0; }
+  header .mode { color: var(--doux); font-size: 13px; }
+  main { display: grid; grid-template-columns: 250px 1fr 330px; gap: 14px; padding: 8px 20px 20px; }
+  .carte { background: var(--carte); border: 1px solid var(--trait); border-radius: 10px; padding: 12px 14px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--doux); margin: 4px 0 8px; }
+  button { width: 100%; margin: 4px 0; padding: 9px 10px; border: 1px solid var(--trait); border-radius: 8px;
+           background: #fff; color: var(--encre); font: inherit; text-align: left; cursor: pointer; }
+  button:hover:not(:disabled) { background: #eef3fa; border-color: #c9d6ea; }
+  button:disabled { color: #b3b9c2; cursor: default; }
+  button.panne { border-left: 4px solid var(--orange); }
+  button.fin { border-left: 4px solid var(--vert); }
+  .gauche .carte + .carte { margin-top: 12px; }
+  #voyant { display: flex; align-items: center; gap: 18px; }
+  #lampe { width: 74px; height: 74px; border-radius: 50%; background: var(--gris); flex: none;
+           box-shadow: inset 0 -6px 12px rgba(0,0,0,.15); transition: background .3s; }
+  #lampe.alerte { animation: clignote 1s infinite; }
+  @keyframes clignote { 50% { filter: brightness(1.35); } }
+  #etat-titre { font-size: 26px; font-weight: 700; }
+  #etat-detail { color: var(--doux); margin-top: 2px; }
+  .centre .carte + .carte { margin-top: 12px; }
+  canvas { width: 100%; height: 210px; display: block; }
+  .legende { color: var(--doux); font-size: 12px; margin-top: 4px; }
+  .pastilles { display: flex; gap: 10px; flex-wrap: wrap; }
+  .pastille { padding: 6px 12px; border-radius: 999px; color: #fff; font-weight: 600; background: var(--vert); }
+  .pastille.ko { background: var(--rouge); }
+  #nwdaf { font-size: 14px; }
+  #nwdaf b { font-size: 18px; }
+  #journal { list-style: none; margin: 0; padding: 0; max-height: 470px; overflow: auto; font-size: 13px; }
+  #journal li { padding: 5px 0; border-bottom: 1px solid var(--trait); display: flex; gap: 8px; }
+  #journal .h { color: var(--doux); font-variant-numeric: tabular-nums; flex: none; }
+  #journal .alerte { color: var(--rouge); font-weight: 600; }
+  #journal .retour { color: var(--vert); font-weight: 600; }
+  #journal .panne { color: var(--orange); }
+  label.son { display: flex; gap: 8px; align-items: center; color: var(--doux); font-size: 13px; margin-top: 8px; }
+  #occupe { color: var(--bleu); font-size: 13px; min-height: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Réseau 5G émulé — détection de pannes</h1>
+  <span class="mode" id="mode"></span>
+</header>
+<main>
+  <section class="gauche">
+    <div class="carte">
+      <h2>Réseau</h2>
+      <button data-action="demarrer">Démarrer le réseau</button>
+      <button data-action="surveillance">Lancer la surveillance</button>
+      <button data-action="arreter">Tout arrêter</button>
+    </div>
+    <div class="carte">
+      <h2>Provoquer une panne</h2>
+      <button class="panne" data-action="latence200">Latence +200 ms</button>
+      <button class="panne" data-action="latence30">Latence +30 ms</button>
+      <button class="panne" data-action="pertes20">Pertes 20 %</button>
+      <button class="panne" data-action="amf">Arrêter l'AMF</button>
+      <button class="panne" data-action="upf">Arrêter l'UPF</button>
+      <button class="fin" data-action="fin">Fin de la panne</button>
+    </div>
+    <div class="carte">
+      <h2>NWDAF</h2>
+      <button data-action="nwdaf">Interroger la NWDAF</button>
+      <label class="son"><input type="checkbox" id="son" checked> son à chaque alerte</label>
+      <div id="occupe"></div>
+    </div>
+  </section>
+
+  <section class="centre">
+    <div class="carte" id="voyant">
+      <div id="lampe"></div>
+      <div>
+        <div id="etat-titre">Arrêté</div>
+        <div id="etat-detail">Démarrez le réseau, puis lancez la surveillance.</div>
+      </div>
+    </div>
+    <div class="carte">
+      <h2>Latence médiane sur 10 s (ms, échelle logarithmique)</h2>
+      <canvas id="c-latence"></canvas>
+      <div class="legende">Trait pointillé : seuil appris. Bandes orangées : pannes injectées. 5 dernières minutes.</div>
+    </div>
+    <div class="carte">
+      <h2>Débit vers le téléphone (Mbit/s)</h2>
+      <canvas id="c-debit"></canvas>
+    </div>
+  </section>
+
+  <section class="droite">
+    <div class="carte">
+      <h2>Fonctions du cœur</h2>
+      <div class="pastilles" id="nf"></div>
+    </div>
+    <div class="carte" style="margin-top:12px">
+      <h2>Avis de la NWDAF</h2>
+      <div id="nwdaf">Pas encore interrogée.</div>
+    </div>
+    <div class="carte" style="margin-top:12px">
+      <h2>Journal</h2>
+      <ul id="journal"></ul>
+    </div>
+  </section>
+</main>
+
+<script>
+const COUL = { vert: "#1f9d55", orange: "#e08a00", rouge: "#d64545", gris: "#9aa3ae", bleu: "#2f6fb3" };
+const TITRES = {
+  "arrêté": ["Arrêté", COUL.gris], "en attente": ["En attente des mesures", COUL.gris],
+  "apprentissage": ["Apprentissage du normal", COUL.gris], "normal": ["Normal", COUL.vert],
+  "à surveiller": ["À surveiller", COUL.orange], "alerte": ["ALERTE", COUL.rouge],
+};
+let audio = null, etatPrecedent = null;
+
+document.querySelectorAll("button[data-action]").forEach(b => b.addEventListener("click", async () => {
+  if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();   // autorisé après un clic
+  const r = await fetch("/action/" + b.dataset.action, { method: "POST" });
+  if (r.status === 409) document.getElementById("occupe").textContent = "Une action est déjà en cours…";
+}));
+
+function bip() {
+  if (!audio || !document.getElementById("son").checked) return;
+  [0, 0.25].forEach(d => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+    g.gain.setValueAtTime(0.25, audio.currentTime + d);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + d + 0.2);
+    o.start(audio.currentTime + d); o.stop(audio.currentTime + d + 0.2);
+  });
+}
+
+function preparer(canvas) {
+  const r = canvas.getBoundingClientRect(), k = window.devicePixelRatio || 1;
+  canvas.width = r.width * k; canvas.height = r.height * k;
+  const ctx = canvas.getContext("2d"); ctx.scale(k, k);
+  return [ctx, r.width, r.height];
+}
+
+function courbe(id, e, valeur, opts) {
+  const [ctx, L, Ht] = preparer(document.getElementById(id));
+  const g = 46, d = 10, h = 8, b = 22, w = L - g - d, hh = Ht - h - b;
+  const t1 = e.t_fin, t0 = t1 - 300;
+  const x = t => g + (t - t0) / 300 * w;
+  const y = opts.log
+    ? v => h + hh - (Math.log10(Math.max(v, opts.min)) - Math.log10(opts.min)) / (Math.log10(opts.max) - Math.log10(opts.min)) * hh
+    : v => h + hh - Math.min(v, opts.max) / opts.max * hh;
+  ctx.font = "11px Segoe UI, Ubuntu, Arial"; ctx.fillStyle = "#6b7280"; ctx.strokeStyle = "#e3e6eb";
+  opts.graduations.forEach(v => {
+    ctx.beginPath(); ctx.moveTo(g, y(v)); ctx.lineTo(g + w, y(v)); ctx.stroke();
+    ctx.fillText(v, 4, y(v) + 4);
+  });
+  for (let m = 0; m <= 5; m++) ctx.fillText(m === 5 ? "0" : `−${5 - m} min`, g + m / 5 * w - (m === 5 ? 6 : 14), Ht - 6);
+  ctx.fillStyle = "rgba(224,138,0,0.16)";
+  e.pannes.forEach(p => {
+    const a = Math.max(x(p.debut), g), z = Math.min(x(p.fin || t1), g + w);
+    if (z > a) ctx.fillRect(a, h, z - a, hh);
+  });
+  if (opts.seuil) {
+    ctx.setLineDash([5, 4]); ctx.strokeStyle = COUL.rouge;
+    ctx.beginPath(); ctx.moveTo(g, y(opts.seuil)); ctx.lineTo(g + w, y(opts.seuil)); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.strokeStyle = opts.couleur; ctx.lineWidth = 1.6; ctx.beginPath();
+  e.points.forEach((p, i) => { const X = x(p.t), Y = y(valeur(p)); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
+  ctx.stroke();
+}
+
+function afficher(e) {
+  document.getElementById("mode").textContent = e.mode === "simulation"
+    ? "mode simulation : rejoue un enregistrement, les boutons ne lancent rien" : "réseau réel (VM)";
+  const [titre, couleur] = TITRES[e.etat] || [e.etat, COUL.gris];
+  document.getElementById("lampe").style.background = couleur;
+  document.getElementById("lampe").className = e.etat === "alerte" ? "alerte" : "";
+  document.getElementById("etat-titre").textContent = titre;
+  let detail = "";
+  if (e.etat === "apprentissage") detail = `${e.apprentissage[0]} / ${e.apprentissage[1]} s`;
+  else if (e.etat === "alerte") detail = e.causes.join(" ; ");
+  else if (e.seuils) detail = `latence habituelle ${e.seuils.rtt_habituel.toFixed(1)} ms, seuil ${e.seuils.rtt.toFixed(1)} ms`;
+  else if (e.etat === "arrêté") detail = "Démarrez le réseau, puis lancez la surveillance.";
+  document.getElementById("etat-detail").textContent = (e.heure ? e.heure + "  " : "") + detail;
+  if (e.etat === "alerte" && etatPrecedent !== "alerte") bip();
+  etatPrecedent = e.etat;
+
+  courbe("c-latence", e, p => p.rtt, { log: true, min: 1, max: 1000, graduations: [1, 10, 100, 1000],
+                                       seuil: e.seuils && e.seuils.rtt, couleur: COUL.bleu });
+  const dmax = Math.max(10, ...e.points.map(p => p.dl));
+  courbe("c-debit", e, p => p.dl, { log: false, max: dmax, graduations: [0, Math.round(dmax / 2), Math.round(dmax)],
+                                     couleur: COUL.vert });
+
+  document.getElementById("nf").innerHTML = ["AMF", "SMF", "UPF"].map(n =>
+    `<span class="pastille ${e.nf.ko.includes(n) ? "ko" : ""}">${n}</span>`).join("") +
+    `<span style="color:#6b7280;align-self:center">${e.nf.actives || "–"} / 8 actives</span>`;
+
+  const n = e.nwdaf;
+  document.getElementById("nwdaf").innerHTML = !n ? "Pas encore interrogée." : n.erreur
+    ? `${n.heure} — ne répond pas (${n.erreur})`
+    : n.raison ? `${n.heure} — pas d'avis : ${n.raison}`
+    : `${n.heure} — anomalie : <b style="color:${n.anomalie ? COUL.rouge : COUL.vert}">${n.anomalie ? "OUI" : "non"}</b>,
+       ${n.pct} % de points jugés anormaux sur ${n.points}`;
+
+  document.getElementById("journal").innerHTML = e.journal.map(j =>
+    `<li><span class="h">${j.heure}</span><span class="${j.genre}">${j.texte}</span></li>`).join("");
+  document.getElementById("occupe").textContent = e.occupe ? `En cours : ${e.occupe}…` : "";
+  document.querySelectorAll("button[data-action]").forEach(b => b.disabled = !!e.occupe);
+}
+
+async function boucle() {
+  try { afficher(await (await fetch("/etat")).json()); } catch (err) { }
+  setTimeout(boucle, 1000);
+}
+boucle();
+</script>
+</body>
+</html>
