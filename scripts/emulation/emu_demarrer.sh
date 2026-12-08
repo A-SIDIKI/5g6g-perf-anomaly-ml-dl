@@ -31,14 +31,14 @@ echo "Cœur Open5GS : actif"
 
 # 3. gNB : attendre le NG Setup (15 s au plus) et vérifier ses ports
 cd "$H/UERANSIM"
-sudo -u "$U" nohup build/nr-gnb -c "$H/configs/ueransim-gnb.yaml" > "$LOG/gnb.log" 2>&1 < /dev/null &
+sudo -u "$U" setsid nohup build/nr-gnb -c "$H/configs/ueransim-gnb.yaml" > "$LOG/gnb.log" 2>&1 < /dev/null &
 for i in $(seq 1 30); do grep -q "NG Setup procedure is successful" "$LOG/gnb.log" && break; sleep 0.5; done
 grep -q "NG Setup procedure is successful" "$LOG/gnb.log" || echec "pas de NG Setup du gNB"
 grep -q "bind failed" "$LOG/gnb.log" && echec "le gNB n'a pas pu ouvrir ses ports (ancien gNB actif ?)"
 echo "gNB : NG Setup réussi"
 
 # 4. UE : attendre son adresse (60 s au plus)
-nohup build/nr-ue -c "$H/configs/ueransim-ue.yaml" > "$LOG/ue.log" 2>&1 < /dev/null &
+setsid nohup build/nr-ue -c "$H/configs/ueransim-ue.yaml" > "$LOG/ue.log" 2>&1 < /dev/null &
 for i in $(seq 1 60); do
   ip netns exec "$NS" ip -4 addr show uesimtun0 2>/dev/null | grep -q inet && break
   sleep 1

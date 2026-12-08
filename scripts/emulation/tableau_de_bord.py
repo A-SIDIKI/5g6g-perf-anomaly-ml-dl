@@ -12,7 +12,7 @@ Usage dans la VM (il lance tc et systemctl, d'où sudo ; il n'écoute que la VM 
 Aperçu sans réseau (n'importe quel PC) : rejoue un enregistrement, les boutons ne lancent rien.
     python tableau_de_bord.py --simulation scenario_2.csv --pannes pannes_scenario_2.csv --vitesse 10
 """
-import argparse, collections, csv, json, os, subprocess, sys, threading, time, urllib.request
+import argparse, collections, csv, json, os, signal, subprocess, sys, threading, time, urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -305,8 +305,19 @@ def serveur(tableau, port):
             ok = tableau.action(nom)
             self._envoyer(200 if ok else 409, json.dumps({"accepte": ok}).encode())
 
+    def quitter(*_):
+        # Ctrl+C (ou pkill) : arrêter tout de suite, sans attendre les tâches de fond
+        for p in tableau.procs:
+            p.terminate()
+        print("\nTableau de bord arrêté.", flush=True)
+        os._exit(0)
+
+    signal.signal(signal.SIGINT, quitter)
+    signal.signal(signal.SIGTERM, quitter)
     print(f"Tableau de bord : http://127.0.0.1:{port}  (Ctrl+C pour arrêter)")
-    ThreadingHTTPServer(("127.0.0.1", port), Gestion).serve_forever()
+    serveur_http = ThreadingHTTPServer(("127.0.0.1", port), Gestion)
+    serveur_http.daemon_threads = True
+    serveur_http.serve_forever()
 
 
 if __name__ == "__main__":
