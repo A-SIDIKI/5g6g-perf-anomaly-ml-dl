@@ -122,3 +122,19 @@ class ReseauLSTMCNN(nn.Module):
         etats, _ = self.lstm(x)                                 # (lot, W, n_cachees)
         motifs = torch.relu(self.conv(etats.permute(0, 2, 1)))  # (lot, filtres, W)
         return self.sortie(motifs.max(dim=2).values)            # pooling : max sur le temps
+
+
+class ReseauTransformer(nn.Module):
+    """Encodeur Transformer : chaque seconde de la fenêtre devient un vecteur (projection + position),
+    l'attention relie toutes les secondes entre elles, la dernière seconde donne la prévision."""
+    def __init__(self, n_variables, W=10, d_modele=32, n_tetes=4, n_couches=2, d_interne=64, abandon=0.1):
+        super().__init__()
+        self.projection = nn.Linear(n_variables, d_modele)
+        self.position = nn.Parameter(torch.zeros(1, W, d_modele))      # position apprise de chaque seconde
+        couche = nn.TransformerEncoderLayer(d_modele, n_tetes, d_interne, abandon, batch_first=True)
+        self.encodeur = nn.TransformerEncoder(couche, n_couches)
+        self.sortie = nn.Linear(d_modele, 1)
+
+    def forward(self, x):                        # x : (lot, W, variables)
+        h = self.encodeur(self.projection(x) + self.position)
+        return self.sortie(h[:, -1, :])
