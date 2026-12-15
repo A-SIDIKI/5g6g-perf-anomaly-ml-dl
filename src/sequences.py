@@ -30,8 +30,9 @@ def fenetres(df, variables, moy, ect, W=10, h=1, cible="debit"):
 
 
 def entrainer_reseau(modele, X_entr, y_entr, X_val, y_val, echelle=100,
-                     max_epoques=60, patience=8, taille_lot=256, lr=1e-3):
+                     max_epoques=60, patience=8, taille_lot=256, lr=1e-3, weight_decay=0.0, bavard=True):
     """Perte MSE, Adam, arrêt précoce. La cible est divisée par `echelle` pour rester proche de 1.
+    weight_decay > 0 : régularisation L2 des poids (contre l'overfitting).
 
     Renvoie le modèle (meilleurs poids) et l'historique des pertes à chaque époque.
     """
@@ -39,7 +40,7 @@ def entrainer_reseau(modele, X_entr, y_entr, X_val, y_val, echelle=100,
                       batch_size=taille_lot, shuffle=True)
     X_v, y_v = torch.tensor(X_val), torch.tensor(y_val).unsqueeze(1) / echelle
     perte = nn.MSELoss()
-    optimiseur = torch.optim.Adam(modele.parameters(), lr=lr)
+    optimiseur = torch.optim.Adam(modele.parameters(), lr=lr, weight_decay=weight_decay)
     meilleure, meilleurs_poids, attente = float("inf"), None, 0
     historique, debut = [], time.time()
     for epoque in range(1, max_epoques + 1):
@@ -62,7 +63,8 @@ def entrainer_reseau(modele, X_entr, y_entr, X_val, y_val, echelle=100,
             if attente >= patience:
                 break
     modele.load_state_dict(meilleurs_poids)
-    print(f"{epoque} époques, meilleure à l'époque {epoque - attente}, {time.time() - debut:.0f} s")
+    if bavard:
+        print(f"{epoque} époques, meilleure à l'époque {epoque - attente}, {time.time() - debut:.0f} s")
     return modele, historique
 
 
@@ -75,53 +77,57 @@ def predire(modele, X, echelle=100):
 
 # ---------------------------------------------------------------- modèles séquentiels
 class ReseauLSTM(nn.Module):
-    def __init__(self, n_variables, n_cachees=32):
+    def __init__(self, n_variables, n_cachees=32, abandon=0.0):
         super().__init__()
         self.lstm = nn.LSTM(n_variables, n_cachees, batch_first=True)
+        self.abandon = nn.Dropout(abandon)
         self.sortie = nn.Linear(n_cachees, 1)
 
     def forward(self, x):                        # x : (lot, W, variables)
         etats, _ = self.lstm(x)                  # (lot, W, n_cachees)
-        return self.sortie(etats[:, -1, :])      # état de la dernière seconde
+        return self.sortie(self.abandon(etats[:, -1, :]))      # état de la dernière seconde
 
 
 class ReseauGRU(nn.Module):
-    def __init__(self, n_variables, n_cachees=32):
+    def __init__(self, n_variables, n_cachees=32, abandon=0.0):
         super().__init__()
         self.gru = nn.GRU(n_variables, n_cachees, batch_first=True)
+        self.abandon = nn.Dropout(abandon)
         self.sortie = nn.Linear(n_cachees, 1)
 
     def forward(self, x):
         etats, _ = self.gru(x)
-        return self.sortie(etats[:, -1, :])
+        return self.sortie(self.abandon(etats[:, -1, :]))
 
 
 class ReseauCNNLSTM(nn.Module):
     """Convolution d'abord (motifs locaux), puis LSTM (enchaînement des motifs)."""
-    def __init__(self, n_variables, n_filtres=32, n_cachees=32):
+    def __init__(self, n_variables, n_filtres=32, n_cachees=32, abandon=0.0):
         super().__init__()
         self.conv = nn.Conv1d(n_variables, n_filtres, kernel_size=3, padding=1)
         self.lstm = nn.LSTM(n_filtres, n_cachees, batch_first=True)
+        self.abandon = nn.Dropout(abandon)
         self.sortie = nn.Linear(n_cachees, 1)
 
     def forward(self, x):
         motifs = torch.relu(self.conv(x.permute(0, 2, 1)))   # (lot, filtres, W)
         etats, _ = self.lstm(motifs.permute(0, 2, 1))        # (lot, W, n_cachees)
-        return self.sortie(etats[:, -1, :])
+        return self.sortie(self.abandon(etats[:, -1, :]))
 
 
 class ReseauLSTMCNN(nn.Module):
     """LSTM d'abord (un état par seconde), puis convolution sur ces états et pooling."""
-    def __init__(self, n_variables, n_cachees=32, n_filtres=32):
+    def __init__(self, n_variables, n_cachees=32, n_filtres=32, abandon=0.0):
         super().__init__()
         self.lstm = nn.LSTM(n_variables, n_cachees, batch_first=True)
         self.conv = nn.Conv1d(n_cachees, n_filtres, kernel_size=3, padding=1)
+        self.abandon = nn.Dropout(abandon)
         self.sortie = nn.Linear(n_filtres, 1)
 
     def forward(self, x):
         etats, _ = self.lstm(x)                                 # (lot, W, n_cachees)
         motifs = torch.relu(self.conv(etats.permute(0, 2, 1)))  # (lot, filtres, W)
-        return self.sortie(motifs.max(dim=2).values)            # pooling : max sur le temps
+        return self.sortie(self.abandon(motifs.max(dim=2).values))   # pooling : max sur le temps
 
 
 class ReseauTransformer(nn.Module):
@@ -137,4 +143,36 @@ class ReseauTransformer(nn.Module):
 
     def forward(self, x):                        # x : (lot, W, variables)
         h = self.encodeur(self.projection(x) + self.position)
+        return self.sortie(h[:, -1, :])
+
+
+class ReseauCNNGRU(nn.Module):
+    """Comme CNN-LSTM, avec un GRU (moins de paramètres) à la place du LSTM."""
+    def __init__(self, n_variables, n_filtres=32, n_cachees=32, abandon=0.0):
+        super().__init__()
+        self.conv = nn.Conv1d(n_variables, n_filtres, kernel_size=3, padding=1)
+        self.gru = nn.GRU(n_filtres, n_cachees, batch_first=True)
+        self.abandon = nn.Dropout(abandon)
+        self.sortie = nn.Linear(n_cachees, 1)
+
+    def forward(self, x):
+        motifs = torch.relu(self.conv(x.permute(0, 2, 1)))   # (lot, filtres, W)
+        etats, _ = self.gru(motifs.permute(0, 2, 1))         # (lot, W, n_cachees)
+        return self.sortie(self.abandon(etats[:, -1, :]))
+
+
+class ReseauCNNTransformer(nn.Module):
+    """Convolution d'abord (motifs locaux sur 3 secondes), puis encodeur Transformer (attention
+    entre toutes les secondes de la fenêtre) ; la dernière seconde donne la prévision."""
+    def __init__(self, n_variables, W=10, n_filtres=32, n_tetes=4, n_couches=2, d_interne=64, abandon=0.1):
+        super().__init__()
+        self.conv = nn.Conv1d(n_variables, n_filtres, kernel_size=3, padding=1)
+        self.position = nn.Parameter(torch.zeros(1, W, n_filtres))
+        couche = nn.TransformerEncoderLayer(n_filtres, n_tetes, d_interne, abandon, batch_first=True)
+        self.encodeur = nn.TransformerEncoder(couche, n_couches)
+        self.sortie = nn.Linear(n_filtres, 1)
+
+    def forward(self, x):
+        motifs = torch.relu(self.conv(x.permute(0, 2, 1))).permute(0, 2, 1)   # (lot, W, filtres)
+        h = self.encodeur(motifs + self.position)
         return self.sortie(h[:, -1, :])
