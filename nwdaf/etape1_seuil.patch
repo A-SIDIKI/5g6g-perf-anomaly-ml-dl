@@ -1,0 +1,11 @@
+--- a/src/ml/isolation_forest.cpp
++++ b/src/ml/isolation_forest.cpp
+@@ -170,7 +170,7 @@
+     // Calibrate threshold
+     auto scores = scoresSamples(X);
+     std::sort(scores.begin(), scores.end()); // ascending (most negative first)
+-    int threshold_idx = (int)((1.0 - contamination_) * scores.size());
++    int threshold_idx = (int)(contamination_ * scores.size());
+     threshold_idx = std::max(0, std::min((int)scores.size() - 1, threshold_idx));
+     threshold_ = scores[threshold_idx];
+     fitted_ = true;

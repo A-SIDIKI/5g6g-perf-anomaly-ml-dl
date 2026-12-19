@@ -7,7 +7,7 @@ from datetime import datetime
 
 URL = "http://127.0.0.1:7779/nwdaf-analytics/v1/analytics?analyticsId=ABNORMAL_BEHAVIOUR"
 COLONNES = ["t", "heure", "points", "raison", "anomalie", "pct_anormal", "confiance", "type",
-            "dernier_anormal"]
+            "dernier_anormal", "causes", "rtt_nwdaf", "perte_nwdaf"]   # 3 dernières : NWDAF étape 2
 
 
 def lire_avis(texte):
@@ -16,8 +16,11 @@ def lire_avis(texte):
     indices = a.get("anomalyIndices")
     # le point le plus récent porte l'indice n-1 : est-il jugé anormal ?
     dernier = "" if indices is None else int(isinstance(n, int) and (n - 1) in indices)
+    causes = a.get("causes")
     return [n, a.get("reason", ""), int(bool(a.get("anomalyDetected"))),
-            a.get("anomalyPct", ""), a.get("confidence", ""), a.get("anomalyType", ""), dernier]
+            a.get("anomalyPct", ""), a.get("confidence", ""), a.get("anomalyType", ""), dernier,
+            "" if causes is None else " | ".join(causes),
+            a.get("latestRttMs", ""), a.get("latestLossPct", "")]
 
 
 def main():
@@ -34,7 +37,7 @@ def main():
                 with urllib.request.urlopen(URL, timeout=5) as r:
                     ligne = lire_avis(r.read().decode())
             except Exception as e:
-                ligne = ["", f"ERREUR {type(e).__name__}", "", "", "", "", ""]
+                ligne = ["", f"ERREUR {type(e).__name__}"] + [""] * (len(COLONNES) - 4)
             ecr.writerow([f"{t:.3f}", datetime.fromtimestamp(t).strftime("%H:%M:%S")] + ligne)
             f.flush()
             k += 1

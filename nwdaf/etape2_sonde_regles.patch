@@ -1,0 +1,416 @@
+diff --git a/config/nwdaf.yaml b/config/nwdaf.yaml
+index 844f187..c8780cd 100644
+--- a/config/nwdaf.yaml
++++ b/config/nwdaf.yaml
+@@ -51,6 +51,11 @@ nwdaf:
+   baseline_stddev_min_kbps: 0.5     # Below this, return BASELINE_TOO_LOW
+   ewma_alpha: 0.3                   # EWMA smoothing factor (0=no adaptation, 1=instant)
+ 
++  # SMART-ICT S5, étape 2 : sonde du plan usager (latence, pertes) et règles de décision
++  probe_target: "auto"              # adresse pingée ; "auto" = adresse de l'UE lue dans le journal de la SMF
++  probe_count: 5                    # pings par cycle (0 = sonde coupée)
++  anomaly_persistence: 3            # relevés anormaux consécutifs avant l'alarme
++
+   # Logging
+   log_level: "info"                 # trace|debug|info|warn|error
+   log_file: "/var/log/open5gs/nwdaf.log"
+diff --git a/include/nwdaf_analytics.hpp b/include/nwdaf_analytics.hpp
+index 97a46c4..c22b722 100644
+--- a/include/nwdaf_analytics.hpp
++++ b/include/nwdaf_analytics.hpp
+@@ -97,6 +97,10 @@ private:
+     IsolationForestN<5> anomaly_model_;
+     // BUG-03: protects anomaly_model_ for concurrent /train + GET /analytics
+     mutable std::shared_mutex ml_mutex_;
++    // SMART-ICT S5, étape 2 : pertes maximales vues pendant l'apprentissage
++    // (seuil de la règle « pertes » ; l'Isolation Forest ne peut pas apprendre
++    // une variable restée constante, à 0, pendant l'apprentissage).
++    double train_loss_max_ = 0.0;
+     // BUG-02: EWMA predictors removed — now live in NwdafCollector::bgLoop
+ 
+     json nfLoad(const std::string& supi, const std::string& start_ts, const std::string& end_ts);
+diff --git a/include/nwdaf_collector.hpp b/include/nwdaf_collector.hpp
+index 771b0b6..49032a6 100644
+--- a/include/nwdaf_collector.hpp
++++ b/include/nwdaf_collector.hpp
+@@ -47,6 +47,12 @@ struct ThroughputSample {
+     double      total_dl_kbps;
+     double      total_ul_kbps;
+     std::map<std::string, std::pair<double,double>> per_iface;
++
++    // SMART-ICT S5, étape 2 : mesures prises au même cycle que le débit.
++    double rtt_ms   = -1.0;              // latence moyenne de la sonde (-1 = aucun ping revenu)
++    double loss_pct = -1.0;              // pings perdus en % (-1 = sonde non faite)
++    int    pdu_sessions = 0;             // sessions PDU actives à cet instant
++    std::vector<std::string> nf_down;    // fonctions critiques (AMF, SMF, UPF) non actives
+ };
+ 
+ struct NfMetric {
+@@ -97,6 +103,11 @@ protected:
+     virtual std::pair<uint64_t,uint64_t> readNetStats(const std::string& iface);
+     virtual int                      querySubscriberCountFromMongo();
+ 
++    // SMART-ICT S5, étape 2 : sonde du plan usager, {latence moyenne ms, pertes %}.
++    // Virtuelle pour que les tests puissent la remplacer.
++    virtual std::pair<double,double> probeUserPlane();
++    std::string                      findUeAddress();
++
+     // BUG-01: injectable clock for testability
+     virtual std::chrono::steady_clock::time_point getCpuNow() const;
+ 
+@@ -142,6 +153,10 @@ private:
+     NetSnapshot prev_net_snapshot_;
+     bool        has_net_snapshot_ = false;
+ 
++    // SMART-ICT S5, étape 2 : adresse de l'UE sondée, relue après une perte totale
++    std::string ue_ip_;
++    bool        ue_ip_relookup_ = true;
++
+     std::thread        bg_thread_;
+     std::atomic<bool>  running_{false};
+     void               bgLoop();
+diff --git a/include/nwdaf_config.hpp b/include/nwdaf_config.hpp
+index c53ece0..9734813 100644
+--- a/include/nwdaf_config.hpp
++++ b/include/nwdaf_config.hpp
+@@ -37,6 +37,14 @@ public:
+     double      baseline_stddev_min_kbps = 0.5;
+     double      ewma_alpha               = 0.3;
+ 
++    // SMART-ICT S5, étape 2 : sonde du plan usager et règles de décision.
++    // probe_target : adresse pingée à chaque cycle ("auto" = adresse de l'UE lue
++    // dans le journal de la SMF) ; probe_count : pings par cycle (0 = sonde coupée) ;
++    // anomaly_persistence : relevés anormaux consécutifs exigés avant l'alarme.
++    std::string probe_target        = "auto";
++    int         probe_count         = 5;
++    int         anomaly_persistence = 3;
++
+     std::string log_level;
+     std::string log_file;
+ 
+diff --git a/src/nwdaf_analytics.cpp b/src/nwdaf_analytics.cpp
+index 44f3c30..ebfbf34 100644
+--- a/src/nwdaf_analytics.cpp
++++ b/src/nwdaf_analytics.cpp
+@@ -37,6 +37,23 @@ std::string NwdafAnalyticsEngine::nowISO() const {
+     return buf;
+ }
+ 
++// ── SMART-ICT S5, étape 2 : variables par relevé ─────────────────────────────
++// Toutes mesurées au même cycle (et non plus des valeurs du moment recopiées
++// sur toute la fenêtre) : latence, pertes, débit descendant et montant, sessions.
++static bool hasProbe(const ThroughputSample& s) { return s.loss_pct >= 0.0; }
++
++static std::array<double,5> probeFeatures(const ThroughputSample& s) {
++    // Aucun ping revenu : on prend le délai d'attente maximal de la sonde (1 s).
++    double rtt = (s.rtt_ms >= 0.0) ? s.rtt_ms : 1000.0;
++    return {rtt, s.loss_pct, s.total_dl_kbps, s.total_ul_kbps, (double)s.pdu_sessions};
++}
++
++static std::vector<ThroughputSample> keepProbed(const std::vector<ThroughputSample>& hist) {
++    std::vector<ThroughputSample> out;
++    for (const auto& s : hist) if (hasProbe(s)) out.push_back(s);
++    return out;
++}
++
+ // ── ARCH-01: data-quality-driven confidence ───────────────────────────────────
+ 
+ double NwdafAnalyticsEngine::computeConfidence(int data_points, int min_points,
+@@ -177,7 +194,8 @@ bool NwdafAnalyticsEngine::isReady() const {
+ 
+ // BUG-04: explicit retrain — always calls fit(), regardless of isFitted() state
+ json NwdafAnalyticsEngine::retrain() {
+-    auto hist = collector_.getThroughputHistory(360);
++    // SMART-ICT S5, étape 2 : seuls les relevés munis de la sonde servent
++    auto hist = keepProbed(collector_.getThroughputHistory(360));
+     int data_points = (int)hist.size();
+ 
+     // Quality gate: require minimum sample count (~20 min at 10s interval)
+@@ -225,39 +243,25 @@ json NwdafAnalyticsEngine::retrain() {
+         };
+     }
+ 
+-    // ARCH-02: build 5-feature training vectors
+-    // Context features are current snapshots — same value across all training
+-    // samples, providing a reference for the current operating point.
+-    auto nf_metrics = collector_.getCachedNfMetrics();
+-    double nf_load_avg = 0.0;
+-    if (!nf_metrics.empty()) {
+-        for (const auto& m : nf_metrics) nf_load_avg += m.load_pct;
+-        nf_load_avg /= (double)nf_metrics.size();
+-    }
+-
+-    int active_sessions = collector_.getActivePduSessionCount();
+-
+-    auto amf_events = collector_.getRecentAmfEvents(500);
+-    int auth_failures = 0;
+-    for (const auto& e : amf_events)
+-        if (e.event_type == "AUTH_FAILURE") ++auth_failures;
+-    double window_minutes = (double)hist.size() * config_.collection_interval_seconds / 60.0;
+-    double auth_failure_rate = (window_minutes > 0) ? auth_failures / window_minutes : 0.0;
+-
++    // SMART-ICT S5, étape 2 : une ligne par relevé (latence, pertes, débits, sessions)
+     std::vector<std::array<double,5>> X;
+     X.reserve(hist.size());
+-    for (const auto& s : hist)
+-        X.push_back({s.total_dl_kbps, s.total_ul_kbps,
+-                     nf_load_avg, (double)active_sessions, auth_failure_rate});
++    double loss_max = 0.0;
++    for (const auto& s : hist) {
++        X.push_back(probeFeatures(s));
++        loss_max = std::max(loss_max, s.loss_pct);
++    }
+ 
+     {
+         std::unique_lock<std::shared_mutex> lk(ml_mutex_);
+         anomaly_model_.fit(X);
++        train_loss_max_ = loss_max;
+     }
+     saveModels();
+ 
+     return {
+         {"status",     "trained"},
++        {"trainLossMaxPct", loss_max},
+         {"dataPoints", (int)X.size()},
+         {"nFeatures",  5},
+         {"ts",         nowISO()}
+@@ -439,7 +443,8 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
+         };
+     }
+ 
+-    auto hist = filterByWindow(collector_.getThroughputHistory(360), start_ts, end_ts);
++    // SMART-ICT S5, étape 2 : seuls les relevés munis de la sonde servent
++    auto hist = keepProbed(filterByWindow(collector_.getThroughputHistory(360), start_ts, end_ts));
+     int n = (int)hist.size();
+ 
+     if (n < config_.anomaly_min_samples) {
+@@ -480,29 +485,14 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
+         };
+     }
+ 
+-    // ARCH-02: build 5-feature matrix — adds NF load, session count, and auth
+-    // failure rate to the per-sample throughput features.
+-    auto nf_metrics = collector_.getCachedNfMetrics();
+-    double nf_load_avg = 0.0;
+-    if (!nf_metrics.empty()) {
+-        for (const auto& m : nf_metrics) nf_load_avg += m.load_pct;
+-        nf_load_avg /= (double)nf_metrics.size();
+-    }
+-
+-    int active_sessions = collector_.getActivePduSessionCount();
+-
+-    auto amf_events = collector_.getRecentAmfEvents(500);
+-    int auth_failures = 0;
+-    for (const auto& e : amf_events)
+-        if (e.event_type == "AUTH_FAILURE") ++auth_failures;
+-    double window_minutes = (double)n * config_.collection_interval_seconds / 60.0;
+-    double auth_failure_rate = (window_minutes > 0) ? auth_failures / window_minutes : 0.0;
+-
++    // SMART-ICT S5, étape 2 : une ligne par relevé (latence, pertes, débits, sessions)
+     std::vector<std::array<double,5>> X;
+     X.reserve(n);
+-    for (const auto& s : hist)
+-        X.push_back({s.total_dl_kbps, s.total_ul_kbps,
+-                     nf_load_avg, (double)active_sessions, auth_failure_rate});
++    double loss_max = 0.0;
++    for (const auto& s : hist) {
++        X.push_back(probeFeatures(s));
++        loss_max = std::max(loss_max, s.loss_pct);
++    }
+ 
+     // BUG-03: exclusive lock for fit; shared lock for predict/score
+     bool just_fitted = false;
+@@ -510,6 +500,7 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
+         std::unique_lock<std::shared_mutex> lk(ml_mutex_);
+         if (!anomaly_model_.isFitted()) {
+             anomaly_model_.fit(X);
++            train_loss_max_ = loss_max;
+             just_fitted = true;
+         }
+     }
+@@ -517,10 +508,12 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
+ 
+     std::vector<int> preds;
+     std::vector<double> scores;
++    double loss_threshold = 0.0;
+     {
+         std::shared_lock<std::shared_mutex> lk(ml_mutex_);
+         preds  = anomaly_model_.predict(X);
+         scores = anomaly_model_.scoresSamples(X);
++        loss_threshold = train_loss_max_;
+     }
+ 
+     std::vector<int> anomaly_indices;
+@@ -535,21 +528,51 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
+     double anomaly_pct = 100.0 * anomaly_indices.size() / n;
+     double avg_score = anomaly_indices.empty() ? 0.0 : score_sum / anomaly_indices.size();
+ 
+-    std::string anomaly_type = "SUSPICION_OF_DDOS_ATTACK";
+-    if      (dl_std > 50)      anomaly_type = "UNEXPECTED_LARGE_RATE";
+-    else if (anomaly_pct > 20) anomaly_type = "UNEXPECTED_WAKEUP";
++    // SMART-ICT S5, étape 2 : décision sur les relevés les plus récents, et non
++    // plus « au moins un point anormal sur toute la fenêtre ».
++    const ThroughputSample& last = hist.back();
++    int persistence = std::max(1, config_.anomaly_persistence);
++    int k = std::min(persistence, n);
++
++    // 1. Règle : une fonction critique du cœur est arrêtée.
++    bool nf_rule = !last.nf_down.empty();
++    // 2. Règle : pertes récentes au-dessus du maximum vu à l'apprentissage.
++    double loss_recent = 0.0;
++    for (int i = n - k; i < n; ++i) loss_recent += hist[i].loss_pct;
++    loss_recent /= k;
++    bool loss_rule = loss_recent > loss_threshold;
++    // 3. Isolation Forest : les « persistence » derniers relevés sont tous anormaux.
++    bool forest_rule = (n >= persistence);
++    for (int i = n - k; i < n && forest_rule; ++i)
++        if (preds[i] != -1) forest_rule = false;
++
++    json causes = json::array();
++    std::string anomaly_type = "NONE";
++    if (forest_rule) { causes.push_back("ISOLATION_FOREST_PERSISTENT"); anomaly_type = "QOS_DEGRADATION"; }
++    if (loss_rule)   { causes.push_back("PACKET_LOSS");                anomaly_type = "PACKET_LOSS"; }
++    if (nf_rule) {
++        std::string names;
++        for (const auto& nf : last.nf_down) names += (names.empty() ? "" : ", ") + nf;
++        causes.push_back("NF_UNAVAILABLE: " + names);
++        anomaly_type = "NF_UNAVAILABLE";
++    }
+ 
+-    // ARCH-01: confidence driven by data coverage; penalised when model is not
+-    // yet fitted from a warm start (uses rule-based threshold instead of trained one).
+     int confidence = (int)computeConfidence(n, config_.anomaly_min_samples, 360,
+                                             anomaly_model_.isFitted() ? 1.0 : 0.7);
+ 
+     return {
+         {"analyticsId",    "ABNORMAL_BEHAVIOUR"},
+         {"ts",             nowISO()},
+-        {"anomalyDetected", !anomaly_indices.empty()},
+-        {"anomalyPct",     anomaly_pct},
++        {"anomalyDetected", !causes.empty()},
+         {"anomalyType",    anomaly_type},
++        {"causes",         causes},
++        {"latestRttMs",    last.rtt_ms},
++        {"latestLossPct",  last.loss_pct},
++        {"recentLossPct",  loss_recent},
++        {"trainLossMaxPct", loss_threshold},
++        {"nfDown",         last.nf_down},
++        {"persistence",    persistence},
++        {"anomalyPct",     anomaly_pct},
+         {"anomalyIndices", anomaly_indices},
+         {"avgAnomalyScore", avg_score},
+         {"dataPoints",     n},
+diff --git a/src/nwdaf_collector.cpp b/src/nwdaf_collector.cpp
+index c887ad4..6bb0350 100644
+--- a/src/nwdaf_collector.cpp
++++ b/src/nwdaf_collector.cpp
+@@ -562,6 +562,76 @@ void NwdafCollector::appendThroughputSample(const ThroughputSample& s) {
+     ul_ewma_.update(s.total_ul_kbps);
+ }
+ 
++// ── SMART-ICT S5, étape 2 : sonde du plan usager ─────────────────────────────
++// Dernière adresse IPv4 attribuée à un UE, lue dans le journal de la SMF
++// (ligne « UE SUPI[...] DNN[...] IPv4[10.45.0.2] ... »).
++std::string NwdafCollector::findUeAddress() {
++    auto it = config_.nf_service_names.find("SMF");
++    if (it == config_.nf_service_names.end()) return "";
++    // Lecture directe du journal, sans la limite « 1 hour ago » de readJournalLines :
++    // l'UE a pu s'attacher bien avant le démarrage de la NWDAF.
++    std::string cmd = "journalctl -u open5gs-" + it->second +
++                      " -n 5000 --no-pager -o cat 2>/dev/null";
++    FILE* fp = popen(cmd.c_str(), "r");
++    if (!fp) return "";
++    static const std::regex ip_re(R"(IPv4\[(\d{1,3}(?:\.\d{1,3}){3})\])");
++    std::string ip;
++    std::smatch m;
++    char buf[1024];
++    while (fgets(buf, sizeof(buf), fp)) {
++        std::string line(buf);
++        if (std::regex_search(line, m, ip_re)) ip = m[1].str();
++    }
++    pclose(fp);
++    return ip;
++}
++
++// Pings vers l'UE à travers le plan usager (ogstun, UPF, GTP-U, gNB, UE) :
++// mesure de bout en bout faite depuis le cœur. Renvoie {latence moyenne, pertes %} ;
++// latence -1 si aucun ping n'est revenu ; {-1, -1} si la sonde n'a pas pu être faite.
++std::pair<double,double> NwdafCollector::probeUserPlane() {
++    if (config_.probe_count <= 0) return {-1.0, -1.0};
++    std::string target = config_.probe_target;
++    if (target.empty() || target == "auto") {
++        if (ue_ip_.empty() || ue_ip_relookup_) {
++            std::string ip = findUeAddress();
++            if (!ip.empty()) {
++                if (ip != ue_ip_) spdlog::info("Sonde du plan usager : UE en {}", ip);
++                ue_ip_ = ip;
++            }
++            ue_ip_relookup_ = false;
++        }
++        target = ue_ip_;
++    }
++    // L'adresse entre dans une commande shell : on n'accepte qu'une IPv4.
++    static const std::regex ipv4_re(R"(^\d{1,3}(\.\d{1,3}){3}$)");
++    if (target.empty() || !std::regex_match(target, ipv4_re)) return {-1.0, -1.0};
++
++    std::string cmd = "ping -n -q -c " + std::to_string(config_.probe_count) +
++                      " -i 0.2 -W 1 " + target + " 2>/dev/null";
++    FILE* fp = popen(cmd.c_str(), "r");
++    if (!fp) return {-1.0, -1.0};
++    std::string out;
++    char buf[256];
++    while (fgets(buf, sizeof(buf), fp)) out += buf;
++    pclose(fp);
++
++    static const std::regex count_re(R"((\d+) packets transmitted, (\d+) received)");
++    static const std::regex rtt_re(R"(= [\d.]+/([\d.]+)/)");
++    std::smatch m;
++    int sent = 0, received = 0;
++    if (std::regex_search(out, m, count_re)) {
++        sent = std::stoi(m[1].str());
++        received = std::stoi(m[2].str());
++    }
++    if (sent == 0) return {-1.0, -1.0};
++    double rtt = -1.0;
++    if (received > 0 && std::regex_search(out, m, rtt_re)) rtt = std::stod(m[1].str());
++    // Perte totale : l'UE a peut-être reçu une nouvelle adresse, on la relira.
++    if (received == 0) ue_ip_relookup_ = true;
++    return {rtt, 100.0 * (sent - received) / sent};
++}
++
+ void NwdafCollector::bgLoop() {
+     while (running_) {
+         try {
+@@ -570,6 +640,17 @@ void NwdafCollector::bgLoop() {
+             auto smf = collectSmfEvents();
+             auto nf  = collectNfLoad();
+ 
++            // SMART-ICT S5, étape 2 : latence, pertes, sessions et état des
++            // fonctions critiques, rangés dans le même relevé que le débit.
++            auto probe = probeUserPlane();
++            tp.rtt_ms   = probe.first;
++            tp.loss_pct = probe.second;
++            tp.pdu_sessions = getActivePduSessionCount();
++            for (const auto& m : nf)
++                if ((m.nf_type == "AMF" || m.nf_type == "SMF" || m.nf_type == "UPF") &&
++                    m.status != "active")
++                    tp.nf_down.push_back(m.nf_type);
++
+             {
+                 std::lock_guard<std::mutex> lk(mutex_);
+                 throughput_history_.push_back(tp);
+diff --git a/src/nwdaf_config.cpp b/src/nwdaf_config.cpp
+index 44d675d..938a03a 100644
+--- a/src/nwdaf_config.cpp
++++ b/src/nwdaf_config.cpp
+@@ -76,6 +76,10 @@ NwdafConfig NwdafConfig::load(const std::string& yaml_path) {
+     cfg.anomaly_min_samples      = n["anomaly_min_samples"]      ? n["anomaly_min_samples"].as<int>()      : 10;
+     cfg.baseline_stddev_min_kbps = n["baseline_stddev_min_kbps"] ? n["baseline_stddev_min_kbps"].as<double>() : 0.5;
+     cfg.ewma_alpha               = n["ewma_alpha"]               ? n["ewma_alpha"].as<double>()             : 0.3;
++    // SMART-ICT S5, étape 2
++    cfg.probe_target        = n["probe_target"]        ? n["probe_target"].as<std::string>()  : "auto";
++    cfg.probe_count         = n["probe_count"]         ? n["probe_count"].as<int>()           : 5;
++    cfg.anomaly_persistence = n["anomaly_persistence"] ? n["anomaly_persistence"].as<int>()   : 3;
+ 
+     cfg.log_level = n["log_level"] ? n["log_level"].as<std::string>() : "info";
+     cfg.log_file  = n["log_file"]  ? n["log_file"].as<std::string>()  : "/var/log/open5gs/nwdaf.log";
