@@ -18,7 +18,10 @@ if [ "${1:-}" = "--neuf" ]; then
   echo "NWDAF : historique et modèle effacés"
 fi
 
-# 1. Routage et NAT (non persistants après redémarrage)
+# 1. Adresse d'ogstun (côté cœur), routage et NAT (non persistants après redémarrage)
+ip -4 addr show ogstun 2>/dev/null | grep -q "10.45.0.1/" || {
+  ip addr add 10.45.0.1/16 dev ogstun && ip link set ogstun up && echo "ogstun : adresse 10.45.0.1 remise"
+}
 sysctl -qw net.ipv4.ip_forward=1
 iptables -t nat -C POSTROUTING -s 10.45.0.0/16 ! -o ogstun -j MASQUERADE >/dev/null 2>&1 || \
   iptables -t nat -A POSTROUTING -s 10.45.0.0/16 ! -o ogstun -j MASQUERADE
