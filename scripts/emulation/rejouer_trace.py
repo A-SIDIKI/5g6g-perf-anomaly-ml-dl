@@ -20,8 +20,9 @@ URL = "http://10.45.0.1:8080/" + FICHIER
 arret = threading.Event()
 
 
-def tc(*args):
-    return subprocess.run(["tc", "qdisc", *args, "dev", "ogstun", "root"],
+def tc(action, *params):
+    # ordre imposé par tc : action, interface, puis paramètres de la file
+    return subprocess.run(["tc", "qdisc", action, "dev", "ogstun", "root", *params],
                           capture_output=True, text=True)
 
 
