@@ -34,11 +34,16 @@ def imposer(kbps):
         raise RuntimeError(r.stderr.strip())
 
 
+en_cours = []   # téléchargement en cours, arrêté avant de retirer la règle tbf
+
+
 def telecharger():
     """Téléchargements enchaînés sans limite : c'est la règle tbf qui fixe le débit."""
     while not arret.is_set():
-        subprocess.run(["ip", "netns", "exec", NS, "curl", "-s", "-m", "60",
-                        "-o", "/dev/null", URL])
+        p = subprocess.Popen(["ip", "netns", "exec", NS, "curl", "-s", "-m", "60",
+                              "-o", "/dev/null", URL])
+        en_cours[:] = [p]
+        p.wait()
 
 
 def main():
@@ -67,6 +72,9 @@ def main():
             print("interrompu")
         finally:
             arret.set()
+            for p in en_cours:   # sinon rafale sans limite une fois la règle retirée
+                p.terminate()
+                p.wait()
             tc("del")
             print("règle tbf retirée")
 

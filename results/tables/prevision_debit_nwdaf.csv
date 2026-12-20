@@ -1,0 +1,6 @@
+méthode,erreur moyenne test (kbit/s),R² test,erreur moyenne trace entière,R² trace entière
+persistance,4218,0.504,3480.0,0.545
+"EWMA de la NWDAF (alpha 0,3)",5222,0.386,4274.0,0.449
+EWMA meilleur alpha (0.9),4226,0.512,3475.0,0.553
+XGBoost appris sur le scénario 6,4457,0.537,,
+XGBoost appris sur RACA,4299,0.566,3517.0,0.61
